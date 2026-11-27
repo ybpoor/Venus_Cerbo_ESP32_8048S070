@@ -363,6 +363,19 @@ static float getSolarBatteryVoltage() {
   return getEffectiveBatteryVoltage();
 }
 
+static float getEffectiveSolarCurrent() {
+  if (d.pvCurrent.valid()) return d.pvCurrent.n;
+  float pwr = (selectedSolar != "auto" && d.pvPower.valid()) ? d.pvPower.n : getEffectiveSolarPower();
+  if (isfinite(pwr) && d.pvVoltage.valid()) {
+    if (d.pvVoltage.n > 1.0f) {
+      float curr = pwr / d.pvVoltage.n;
+      return curr > 0.0f ? curr : 0.0f;
+    }
+    if (pwr <= 0.5f) return 0.0f;
+  }
+  return NAN;
+}
+
 static bool hasGridData() {
   return d.activeInConnected.valid() || isfinite(getEffectiveGridPower()) || isfinite(getGridVoltage());
 }
@@ -611,8 +624,11 @@ static void onMessage(char *topic, uint8_t *payload, unsigned int length) {
   // SOLAR CHARGER
   else if (service == "solarcharger" && sameInstance(service, instance, selectedSolar, resolvedSolar)) {
     if (path == "Yield/Power") assign(d.pvPower, n);
+    else if (path == "Pv/0/P" && !d.pvPower.valid()) assign(d.pvPower, n);
     else if (path == "Pv/V") assign(d.pvVoltage, n);
+    else if (path == "Pv/0/V" && !d.pvVoltage.valid()) assign(d.pvVoltage, n);
     else if (path == "Pv/I") assign(d.pvCurrent, n);
+    else if (path == "Pv/0/I" && !d.pvCurrent.valid()) assign(d.pvCurrent, n);
     else if (path == "History/Daily/0/Yield") assign(d.yieldToday, n);
     else if (path == "History/Daily/1/Yield") assign(d.yieldYesterday, n);
     else if (path == "History/Daily/0/MaxPower") assign(d.maxPowerToday, n);
@@ -1379,7 +1395,7 @@ static void refreshUi() {
     put(6, show(d.maxPowerToday, "W"));
     put(7, show(d.pvVoltage, "V", 1));
     put(8, showFloat(getSolarBatteryVoltage(), "V", 2));
-    put(9, show(d.pvCurrent, "A", 1));
+    put(9, showFloat(getEffectiveSolarCurrent(), "A", 1));
   }
 
   // --------------------------------------------------------------------------
