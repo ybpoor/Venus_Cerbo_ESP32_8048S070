@@ -63,6 +63,7 @@ bool apActive = false;
 
 uint8_t brightnessPct = 100;      // 10 - 100% (100 = steady HIGH, matches verified hardware)
 uint32_t sleepTimeoutSec = 300;   // 0 = never, 60, 180, 300, 600
+float configuredBatteryAh = 0.0f; // 0 = auto (use BMS InstalledCapacity / Capacity)
 uint32_t lastActivityMs = 0;
 bool isScreenSleeping = false;
 
@@ -111,6 +112,8 @@ struct Data {
   Value batteryPower;
   Value batteryTemp;
   Value batteryConsumed;
+  Value batteryCapacity;       // Remaining capacity (Ah) from battery/<inst>/Capacity
+  Value installedCapacity;     // Nominal total capacity (Ah) from battery/<inst>/InstalledCapacity
 
   // AC / Inverter / Grid metrics
   Value acLoad;
@@ -397,17 +400,84 @@ static String showFloat(float val, const char *unit, int dec = 0) {
   return String(val, dec) + (unit[0] ? String(" ") + unit : String(""));
 }
 
-static String formatTimeToGo(const Value &v, float currentVal) {
+static float getEffectiveBatteryInstalledAh(float soc) {
+  if (configuredBatteryAh > 0.0f) return configuredBatteryAh;
+  if (isfinite(d.installedCapacity.n) && d.installedCapacity.n > 0.0f) return d.installedCapacity.n;
+  if (d.batteryCapacity.valid() && d.batteryCapacity.n > 0.0f && isfinite(soc) && soc > 1.0f) {
+    return d.batteryCapacity.n / (soc / 100.0f);
+  }
+  return NAN;
+}
+
+static float getEffectiveBatteryRemainingAh(float soc) {
+  if (d.batteryCapacity.valid() && d.batteryCapacity.n >= 0.0f) return d.batteryCapacity.n;
+  float totalAh = getEffectiveBatteryInstalledAh(soc);
+  if (isfinite(totalAh) && isfinite(soc)) {
+    return totalAh * constrain(soc, 0.0f, 100.0f) / 100.0f;
+  }
+  return NAN;
+}
+
+static float getEffectiveBatteryConsumedAh(float soc, bool *isEstimated = nullptr) {
+  if (d.batteryConsumed.valid()) {
+    if (isEstimated) *isEstimated = false;
+    return d.batteryConsumed.n;
+  }
+  float totalAh = getEffectiveBatteryInstalledAh(soc);
+  if (isfinite(totalAh) && totalAh > 0.0f) {
+    float remAh = getEffectiveBatteryRemainingAh(soc);
+    if (isfinite(remAh)) {
+      float consumed = totalAh - remAh;
+      if (consumed < 0.0f) consumed = 0.0f;
+      if (isEstimated) *isEstimated = true;
+      return consumed > 0.05f ? -consumed : 0.0f;
+    }
+  }
+  if (isEstimated) *isEstimated = false;
+  return NAN;
+}
+
+static String formatConsumedAh(float soc) {
+  bool est = false;
+  float ah = getEffectiveBatteryConsumedAh(soc, &est);
+  if (!isfinite(ah)) return "--";
+  return (est ? String("~") : String("")) + String(ah, 1) + " Ah";
+}
+
+static float getEffectiveTimeToGoSec(float soc, float currentVal, bool *isEstimated = nullptr) {
+  if (d.timeToGo.valid() && d.timeToGo.n > 0.0f) {
+    if (isEstimated) *isEstimated = false;
+    return d.timeToGo.n;
+  }
+  if (isfinite(currentVal) && currentVal < -0.3f) {
+    float remAh = getEffectiveBatteryRemainingAh(soc);
+    if (isfinite(remAh) && remAh > 0.0f) {
+      if (isEstimated) *isEstimated = true;
+      return (remAh / fabsf(currentVal)) * 3600.0f;
+    }
+  }
+  if (isEstimated) *isEstimated = false;
+  return NAN;
+}
+
+static String formatTimeToGo(float soc, float currentVal) {
   if (isfinite(currentVal) && currentVal > 0.3f) return "Charging";
-  if (!v.valid()) return "--";
-  uint32_t s = (uint32_t)v.n;
-  if (s == 0 || s > 86400 * 30) return "--";
+  bool est = false;
+  float sec = getEffectiveTimeToGoSec(soc, currentVal, &est);
+  uint32_t s = isfinite(sec) ? (uint32_t)sec : 0;
+  if (!isfinite(sec) || s == 0 || s > 86400 * 30) {
+    if (isfinite(currentVal) && fabsf(currentVal) <= 0.3f) {
+      return (isfinite(soc) && soc >= 99.0f) ? "Full" : "Idle";
+    }
+    return "--";
+  }
   uint32_t days = s / 86400;
   uint32_t hours = (s % 86400) / 3600;
   uint32_t mins = (s % 3600) / 60;
-  if (days > 0) return String(days) + "d " + String(hours) + "h";
-  if (hours > 0) return String(hours) + "h " + String(mins) + "m";
-  return String(mins) + " min";
+  String prefix = est ? "~" : "";
+  if (days > 0) return prefix + String(days) + "d " + String(hours) + "h";
+  if (hours > 0) return prefix + String(hours) + "h " + String(mins) + "m";
+  return prefix + String(mins) + " min";
 }
 
 static String formatBatteryPower(float power, float current) {
@@ -597,6 +667,9 @@ static void onMessage(char *topic, uint8_t *payload, unsigned int length) {
     else if (path == "Dc/Battery/Power") assign(d.systemBatteryPower, n);
     else if (path == "Dc/Battery/State") assign(d.batteryState, n);
     else if (path == "Dc/Battery/TimeToGo") assign(d.timeToGo, n);
+    else if (path == "Dc/Battery/ConsumedAmphours") assign(d.batteryConsumed, n);
+    else if (path == "Dc/Battery/Capacity" && !d.batteryCapacity.valid()) assign(d.batteryCapacity, n);
+    else if (path == "Dc/Battery/InstalledCapacity" && !isfinite(d.installedCapacity.n)) assign(d.installedCapacity, n);
     else if (path == "Dc/Pv/Power") assign(d.systemPvPower, n);
     else if (path == "Ac/Consumption/L1/Power") assign(d.acLoadL1, n);
     else if (path == "Ac/Consumption/L2/Power") assign(d.acLoadL2, n);
@@ -620,6 +693,8 @@ static void onMessage(char *topic, uint8_t *payload, unsigned int length) {
     else if (path == "Dc/0/Temperature") assign(d.batteryTemp, n);
     else if (path == "TimeToGo") assign(d.timeToGo, n);
     else if (path == "ConsumedAmphours") assign(d.batteryConsumed, n);
+    else if (path == "Capacity") assign(d.batteryCapacity, n);
+    else if (path == "InstalledCapacity") assign(d.installedCapacity, n);
   }
   // SOLAR CHARGER
   else if (service == "solarcharger" && sameInstance(service, instance, selectedSolar, resolvedSolar)) {
@@ -751,6 +826,8 @@ static String htmlPage() {
   };
 
   renderSelect("battery", "Battery Device", selectedBattery, "battery");
+  s += "<label>Battery Capacity Override (Ah, Optional)</label><input name='bat_ah' type='number' step='0.1' min='0' max='100000' value='" + (configuredBatteryAh > 0.0f ? String(configuredBatteryAh, 1) : String("")) + "' placeholder='Auto (from BMS InstalledCapacity / Capacity)'>";
+  s += "<small>Leave blank or 0 to use BMS capacity automatically. Used to estimate Consumed Ah &amp; Time Left when BMS omits them.</small>";
   renderSelect("solar", "Solar Charger (MPPT)", selectedSolar, "solarcharger");
   renderSelect("inverter", "VE.Bus / Inverter / MultiPlus", selectedInverter, "vebus", "inverter");
 
@@ -834,10 +911,21 @@ static void setupWeb() {
     doc["portal_id"] = portalId;
     doc["solar_power"] = getEffectiveSolarPower();
     doc["solar_yield_today"] = d.yieldToday.valid() ? d.yieldToday.n : -1;
-    doc["battery_soc"] = getEffectiveBatterySoc();
+    float apiBatSoc = getEffectiveBatterySoc();
+    float apiBatCurr = getEffectiveBatteryCurrent();
+    bool consumedEst = false, ttgEst = false;
+    float apiConsumedAh = getEffectiveBatteryConsumedAh(apiBatSoc, &consumedEst);
+    float apiTtgSec = getEffectiveTimeToGoSec(apiBatSoc, apiBatCurr, &ttgEst);
+    doc["battery_soc"] = apiBatSoc;
     doc["battery_power"] = getEffectiveBatteryPower();
     doc["battery_voltage"] = getEffectiveBatteryVoltage();
-    doc["battery_current"] = getEffectiveBatteryCurrent();
+    doc["battery_current"] = apiBatCurr;
+    doc["battery_installed_ah"] = getEffectiveBatteryInstalledAh(apiBatSoc);
+    doc["battery_remaining_ah"] = getEffectiveBatteryRemainingAh(apiBatSoc);
+    doc["battery_consumed_ah"] = apiConsumedAh;
+    doc["battery_consumed_estimated"] = consumedEst;
+    doc["battery_time_to_go_sec"] = apiTtgSec;
+    doc["battery_time_to_go_estimated"] = ttgEst;
     doc["ac_load"] = getEffectiveAcLoad();
     doc["grid_power"] = getEffectiveGridPower();
     doc["grid_voltage"] = getGridVoltage();
@@ -864,6 +952,15 @@ static void setupWeb() {
     if (server.hasArg("user")) prefs.putString("user", server.arg("user"));
     if (server.hasArg("pass") && !server.arg("pass").isEmpty()) prefs.putString("pass", server.arg("pass"));
     if (server.hasArg("battery")) prefs.putString("battery", server.arg("battery"));
+    if (server.hasArg("bat_ah")) {
+      String rawAh = server.arg("bat_ah");
+      rawAh.trim();
+      float ah = rawAh.isEmpty() ? 0.0f : rawAh.toFloat();
+      if (!isfinite(ah) || ah < 0.0f) ah = 0.0f;
+      if (ah > 100000.0f) ah = 100000.0f;
+      configuredBatteryAh = ah;
+      prefs.putFloat("bat_ah", configuredBatteryAh);
+    }
     if (server.hasArg("solar")) prefs.putString("solar", server.arg("solar"));
     if (server.hasArg("inverter")) prefs.putString("inverter", server.arg("inverter"));
     if (server.hasArg("bright")) {
@@ -1344,7 +1441,7 @@ static void refreshUi() {
     if (metricLabels[10]) lv_obj_set_style_text_color(metricLabels[10], color(batPowerColor), 0);
     put(11, showFloat(batVolt, "V", 2));
     put(12, showFloat(batCurr, "A", 1));
-    put(13, formatTimeToGo(d.timeToGo, batCurr));
+    put(13, formatTimeToGo(batSoc, batCurr));
     put(14, show(d.batteryTemp, "C", 1));
 
     put(15, showFloat(acLd, "W"));
@@ -1368,8 +1465,8 @@ static void refreshUi() {
     }
     put(1, formatBatteryPower(batPower, batCurr));
     if (metricLabels[1]) lv_obj_set_style_text_color(metricLabels[1], color(batPowerColor), 0);
-    put(2, formatTimeToGo(d.timeToGo, batCurr));
-    put(3, show(d.batteryConsumed, "Ah", 1));
+    put(2, formatTimeToGo(batSoc, batCurr));
+    put(3, formatConsumedAh(batSoc));
     put(4, getResolvedDeviceLabel(resolvedBattery, selectedBattery));
 
     put(5, showFloat(batVolt, "V", 2));
@@ -1562,6 +1659,8 @@ void setup() {
   mqttUser = prefs.getString("user", "");
   mqttPass = prefs.getString("pass", "");
   selectedBattery = prefs.getString("battery", "auto");
+  configuredBatteryAh = prefs.getFloat("bat_ah", 0.0f);
+  if (!isfinite(configuredBatteryAh) || configuredBatteryAh < 0.0f) configuredBatteryAh = 0.0f;
   selectedSolar = prefs.getString("solar", "auto");
   selectedInverter = prefs.getString("inverter", "auto");
   brightnessPct = prefs.getUChar("bright", 100);
